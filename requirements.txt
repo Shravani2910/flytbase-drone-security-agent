@@ -2,3 +2,6 @@ streamlit
 pandas
 pytest
 opencv-python-headless
+fastapi
+uvicorn
+httpx
