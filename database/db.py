@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Any, Iterator, Sequence
+
+import psycopg
+from psycopg.rows import dict_row
 
 from core.models import Detection, SecurityAlert, SecurityEvent, TelemetryPoint, VideoFrame
 
@@ -94,21 +98,50 @@ _SEVERITY_ORDER = (
 
 
 class Database:
-    """Small SQLite repository; each operation owns and closes its connection."""
+    """Small SQL repository; each operation owns and closes its connection."""
 
     def __init__(self, path: str | Path | None = None) -> None:
-        configured_path = path or os.environ.get(
-            "DRONE_SECURITY_DB",
-            str(Path(__file__).resolve().parents[1] / "data" / "drone_security.sqlite3"),
-        )
-        self.path = str(configured_path)
-        if self.path != ":memory:":
-            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        with self._connection() as connection:
-            connection.executescript(_SCHEMA)
+        self.database_url = None if path is not None else os.environ.get("DATABASE_URL")
+        if self.database_url:
+            self.path = self.database_url
+            with self._connection() as connection:
+                for statement in _SCHEMA.split(";"):
+                    if statement.strip():
+                        connection.execute(statement)
+        else:
+            if os.environ.get("VERCEL") == "1":
+                raise DatabaseConfigurationError(
+                    "DATABASE_URL must point to a persistent PostgreSQL database on Vercel"
+                )
+            configured_path = path or os.environ.get(
+                "DRONE_SECURITY_DB",
+                str(Path(__file__).resolve().parents[1] / "data" / "drone_security.sqlite3"),
+            )
+            self.path = str(configured_path)
+            if self.path != ":memory:":
+                Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+            with self._connection() as connection:
+                connection.executescript(_SCHEMA)
 
     @contextmanager
-    def _connection(self) -> Iterator[sqlite3.Connection]:
+    def _connection(self) -> Iterator[Any]:
+        if self.database_url:
+            connection = psycopg.connect(
+                self.database_url,
+                row_factory=dict_row,
+                connect_timeout=10,
+                prepare_threshold=None,
+            )
+            try:
+                yield _PostgresConnection(connection)
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
+            return
+
         connection = sqlite3.connect(self.path, timeout=10)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
@@ -411,7 +444,8 @@ class Database:
                     (SELECT group_concat(DISTINCT i.id)
                      FROM incident_frames inf JOIN incidents i ON i.id=inf.incident_id
                      WHERE inf.frame_id=f.id) AS incident_ids,
-                    (SELECT group_concat(t.location || ' @ ' || printf('%.1fm', t.altitude))
+                    (SELECT group_concat(t.location || ' @ ' ||
+                                         CAST(ROUND(CAST(t.altitude AS NUMERIC), 1) AS TEXT) || 'm')
                      FROM frame_telemetry ft JOIN telemetry t ON t.id=ft.telemetry_id
                      WHERE ft.frame_id=f.id) AS telemetry_context
                 FROM frames f WHERE f.session_id = ?
@@ -541,3 +575,93 @@ class Database:
 def _stable_id(*parts: str) -> str:
     payload = "\x1f".join(parts).encode("utf-8")
     return f"alert-{hashlib.sha256(payload).hexdigest()[:24]}"
+
+
+class DatabaseConfigurationError(RuntimeError):
+    """Raised when a deployment has no configured persistent database."""
+
+
+class _PostgresConnection:
+    def __init__(self, connection: psycopg.Connection) -> None:
+        self._connection = connection
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> Any:
+        return self._connection.execute(_translate_postgres_sql(sql), params)
+
+
+def _translate_postgres_sql(sql: str) -> str:
+    """Translate the small set of SQLite SQL idioms used by this repository."""
+    sql = _translate_group_concat(sql)
+    if re.match(r"\s*INSERT\s+OR\s+IGNORE\s+INTO\b", sql, re.IGNORECASE):
+        sql = re.sub(
+            r"INSERT\s+OR\s+IGNORE\s+INTO\b",
+            "INSERT INTO",
+            sql,
+            count=1,
+            flags=re.IGNORECASE,
+        ).rstrip().rstrip(";")
+        sql += " ON CONFLICT DO NOTHING"
+    return sql.replace("?", "%s")
+
+
+def _translate_group_concat(sql: str) -> str:
+    """Map SQLite group_concat calls to PostgreSQL string_agg calls."""
+    pattern = re.compile(r"\bgroup_concat\s*\(", re.IGNORECASE)
+    while True:
+        match = pattern.search(sql)
+        if match is None:
+            return sql
+        opening = match.end() - 1
+        depth = 1
+        quote: str | None = None
+        closing = opening + 1
+        while closing < len(sql) and depth:
+            character = sql[closing]
+            if quote:
+                if character == quote:
+                    if closing + 1 < len(sql) and sql[closing + 1] == quote:
+                        closing += 1
+                    else:
+                        quote = None
+            elif character in ("'", '"'):
+                quote = character
+            elif character == "(":
+                depth += 1
+            elif character == ")":
+                depth -= 1
+            closing += 1
+        if depth:
+            raise ValueError("Unclosed group_concat expression")
+
+        arguments = sql[opening + 1 : closing - 1]
+        argument_depth = 0
+        quote = None
+        separator_index = None
+        for index, character in enumerate(arguments):
+            if quote:
+                if character == quote:
+                    if index + 1 < len(arguments) and arguments[index + 1] == quote:
+                        continue
+                    quote = None
+            elif character in ("'", '"'):
+                quote = character
+            elif character == "(":
+                argument_depth += 1
+            elif character == ")":
+                argument_depth -= 1
+            elif character == "," and argument_depth == 0:
+                separator_index = index
+                break
+
+        if separator_index is None:
+            expression = arguments.strip()
+            separator = "','"
+        else:
+            expression = arguments[:separator_index].strip()
+            separator = arguments[separator_index + 1 :].strip()
+        distinct = ""
+        if expression[:9].upper() == "DISTINCT ":
+            distinct = "DISTINCT "
+            expression = expression[9:].strip()
+        replacement = f"string_agg({distinct}{expression}, {separator})"
+        sql = sql[: match.start()] + replacement + sql[closing:]

@@ -1,0 +1,87 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-background: var(--background);
+  --color-panel: var(--panel);
+  --color-panel-strong: var(--panel-strong);
+  --color-edge: var(--edge);
+  --color-muted: var(--muted);
+  --color-cyan: var(--cyan);
+  --color-amber: var(--amber);
+  --color-danger: var(--danger);
+  --font-sans: var(--font-interface);
+}
+
+:root {
+  color-scheme: dark;
+  --background: #071018;
+  --panel: rgba(15, 27, 38, 0.88);
+  --panel-strong: #101d29;
+  --edge: rgba(142, 175, 194, 0.14);
+  --muted: #8296a7;
+  --cyan: #66d8d1;
+  --amber: #eab96a;
+  --danger: #ff6e72;
+  --font-interface: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  min-height: 100%;
+  background: var(--background);
+}
+
+body {
+  min-height: 100vh;
+  margin: 0;
+  color: #e7eff5;
+  font-family: var(--font-interface);
+  background:
+    radial-gradient(ellipse at 79% -14%, rgba(32, 113, 117, 0.2), transparent 34rem),
+    radial-gradient(ellipse at -12% 65%, rgba(21, 65, 87, 0.16), transparent 34rem),
+    linear-gradient(145deg, #071018 0%, #09141e 54%, #071018 100%);
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+button,
+a,
+select {
+  -webkit-tap-highlight-color: transparent;
+}
+
+::selection {
+  color: #061012;
+  background: #66d8d1;
+}
+
+.grid-texture {
+  background-image:
+    linear-gradient(rgba(147, 177, 190, 0.025) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(147, 177, 190, 0.025) 1px, transparent 1px);
+  background-size: 34px 34px;
+}
+
+.scrollbar-thin {
+  scrollbar-color: #28414e transparent;
+  scrollbar-width: thin;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
